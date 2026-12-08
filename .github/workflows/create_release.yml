@@ -20,70 +20,125 @@ permissions:
   contents: write
 
 jobs:
-  build-and-package:
+  build-desktop:
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: windows-latest
             platform: windows-x86_64
+            package_task: "packageReleaseExe"
           - os: ubuntu-latest
             platform: linux-x86_64
+            package_task: "packageReleaseDeb packageReleaseRpm"
           - os: macos-15-intel
             platform: macos-x86_64
+            package_task: "packageReleaseDmg"
           - os: macos-latest
             platform: macos-arm64
+            package_task: "packageReleaseDmg"
     runs-on: ${{ matrix.os }}
-    name: Build ${{ matrix.platform }}
+    name: Desktop ${{ matrix.platform }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
       - name: Setup JDK 21
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v6
         with:
           java-version: "21"
           distribution: "zulu"
-          cache: "gradle"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-provider: basic
+
+      - name: Tune Gradle for CI runners
+        shell: bash
+        run: |
+          {
+            grep -vE '^(org\.gradle\.jvmargs|kotlin\.daemon\.jvmargs)=' gradle.properties || true
+            echo 'org.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=1g -XX:ReservedCodeCacheSize=512m -Dfile.encoding=UTF-8'
+            echo 'kotlin.daemon.jvmargs=-Xmx2g'
+          } > gradle.properties.ci
+          mv gradle.properties.ci gradle.properties
 
       - name: Grant execute permission for gradlew
+        if: runner.os != 'Windows'
         run: chmod +x gradlew
 
-      - name: Package Release Distribution
-        run: ./gradlew packageReleaseDistributionForCurrentOS
+      - name: Install Linux packaging tools
+        if: matrix.os == 'ubuntu-latest'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fakeroot rpm
+
+      - name: Create slim distributable and platform installer
+        shell: bash
+        run: ./gradlew createReleaseDistributable ${{ matrix.package_task }}
 
       - name: Rename and Prepare Artifacts
         shell: bash
         run: |
+          set -euo pipefail
           OUT_DIR="build/compose/binaries/main-release"
+          APP_NAME="compose-multiplatform-xlog-decode"
           mkdir -p ./ready-to-upload
-          
-          if [ "${{ matrix.os }}" = "windows-latest" ]; then
-            mv $OUT_DIR/exe/*.exe ./ready-to-upload/compose-multiplatform-xlog-decode-${{ matrix.platform }}.exe
-            7z a -tzip ./ready-to-upload/compose-multiplatform-xlog-decode-${{ matrix.platform }}.zip ./$OUT_DIR/app/*
-          
+
+          # jpackage layouts differ by OS:
+          # Windows: app/<name>/runtime
+          # Linux:   app/<name>/lib/runtime
+          # macOS:   app/<name>.app/Contents/runtime
+          if [[ "${{ matrix.os }}" == macos-* ]]; then
+            APP_DIR="$OUT_DIR/app/${APP_NAME}.app"
+            RUNTIME_DIR="$APP_DIR/Contents/runtime"
           elif [ "${{ matrix.os }}" = "ubuntu-latest" ]; then
-            mv $OUT_DIR/rpm/*.rpm ./ready-to-upload/compose-multiplatform-xlog-decode-${{ matrix.platform }}.rpm
-            mv $OUT_DIR/deb/*.deb ./ready-to-upload/compose-multiplatform-xlog-decode-${{ matrix.platform }}.deb
-          
-          else # macOS
-            mv $OUT_DIR/dmg/*.dmg ./ready-to-upload/compose-multiplatform-xlog-decode-${{ matrix.platform }}.dmg
+            APP_DIR="$OUT_DIR/app/${APP_NAME}"
+            RUNTIME_DIR="$APP_DIR/lib/runtime"
+          else
+            APP_DIR="$OUT_DIR/app/${APP_NAME}"
+            RUNTIME_DIR="$APP_DIR/runtime"
+          fi
+
+          if [ ! -d "$RUNTIME_DIR" ]; then
+            echo "Missing slim runtime at $RUNTIME_DIR"
+            echo "Contents of $OUT_DIR/app:"
+            ls -la "$OUT_DIR/app" || true
+            exit 1
+          fi
+          if [ -f "$RUNTIME_DIR/bin/libcef.dll" ] \
+            || [ -f "$RUNTIME_DIR/lib/libcef.so" ] \
+            || [ -f "$RUNTIME_DIR/lib/libcef.dylib" ] \
+            || [ -d "$APP_DIR/Contents/Frameworks/Chromium Embedded Framework.framework" ]; then
+            echo "Refusing to publish a runtime that embeds JCEF/Chromium"
+            exit 1
+          fi
+
+          if [ "${{ matrix.os }}" = "windows-latest" ]; then
+            mv "$OUT_DIR"/exe/*.exe "./ready-to-upload/${APP_NAME}-${{ matrix.platform }}.exe"
+            7z a -tzip "./ready-to-upload/${APP_NAME}-${{ matrix.platform }}.zip" "$APP_DIR"
+
+          elif [ "${{ matrix.os }}" = "ubuntu-latest" ]; then
+            mv "$OUT_DIR"/rpm/*.rpm "./ready-to-upload/${APP_NAME}-${{ matrix.platform }}.rpm"
+            mv "$OUT_DIR"/deb/*.deb "./ready-to-upload/${APP_NAME}-${{ matrix.platform }}.deb"
+
+          else
+            mv "$OUT_DIR"/dmg/*.dmg "./ready-to-upload/${APP_NAME}-${{ matrix.platform }}.dmg"
           fi
 
       - name: Upload Artifacts
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: artifacts-${{ matrix.platform }}
           path: ./ready-to-upload/*
           retention-days: 1
 
   release:
-    needs: [ build-and-package ]
+    needs: [ build-desktop ]
     runs-on: ubuntu-latest
     steps:
       - name: Download All Artifacts
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           path: ./release-artifacts
           pattern: artifacts-*
@@ -94,7 +149,7 @@ jobs:
         run: echo "now=$(TZ='Asia/Shanghai' date +'%Y.%m.%d')" >> $GITHUB_OUTPUT
 
       - name: Create GitHub Release
-        uses: ncipollo/release-action@v1
+        uses: ncipollo/release-action@v1.21.0
         with:
           allowUpdates: true
           generateReleaseNotes: false

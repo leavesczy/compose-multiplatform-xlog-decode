@@ -21,7 +21,7 @@ kotlin {
 
 dependencies {
     implementation(project(":core"))
-    implementation(compose.desktop.currentOs)
+    implementation(libs.jetbrains.compose.desktop)
     implementation(libs.jetbrains.compose.material3)
     implementation(libs.jetbrains.compose.components.resources)
     implementation(libs.jetbrains.lifecycle.viewmodel.compose)
@@ -67,7 +67,9 @@ compose.desktop {
             modules = arrayListOf("jdk.unsupported", "java.desktop", "java.logging")
             when (currentOS) {
                 OS.Windows -> {
-                    targetFormats(TargetFormat.AppImage, TargetFormat.Exe)
+                    // Portable folder comes from createReleaseDistributable (jlink runtime).
+                    // Avoid TargetFormat.AppImage: packageReleaseAppImage embeds a full JDK.
+                    targetFormats(TargetFormat.Exe)
                 }
 
                 OS.MacOs -> {
@@ -110,12 +112,11 @@ compose.desktop {
         buildTypes.release {
             proguard {
                 // Kotlin 2.4 metadata needs ProGuard ≥7.9.x (Compose default 7.8 maxes at 2.3).
-                version.set("7.9.1")
+                version.set("7.10.0")
                 isEnabled.set(true)
-                // Obfuscate/shrink dependencies where safe; business code kept in proguard-rules.
                 obfuscate.set(true)
-                // Optimize other deps; Compose/Skiko protected via -keep,includecode.
-                optimize.set(true)
+                // Compose/Kotlin bytecode breaks under ProGuard optimize (VerifyError).
+                optimize.set(false)
                 // Must stay off: merging jars breaks BouncyCastle digests / META-INF.
                 joinOutputJars.set(false)
                 configurationFiles.from("proguard-rules.pro")

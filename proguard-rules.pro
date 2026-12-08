@@ -1,5 +1,5 @@
 -ignorewarnings
--optimizationpasses 10
+-dontoptimize
 -dontwarn **
 
 -keep class github.leavesczy.xlog.decode.** { *; }
